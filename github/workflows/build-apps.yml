@@ -1,0 +1,174 @@
+# Builds downloadable apps for macOS (.dmg) and Windows (installer .exe).
+#
+# Run it from the Actions tab ("Build apps" -> Run workflow), or push a tag like v2.1 to also publish a GitHub Release.
+# Downloads appear under the run's "Artifacts" (and on the Release page for tags).
+#
+# If the app lives in a subfolder of the repository, set APP_DIR below to that folder (e.g. "tools/confocal-deck").
+# Code signing is optional: add the secrets named in the signing steps and they switch on; without them the apps are
+# unsigned (macOS: Privacy & Security -> Open Anyway the first time; Windows: More info -> Run anyway).
+
+name: Build apps
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  APP_DIR: .
+  PYTHON_VERSION: "3.12"
+  APP_NAME: ConfocalDeck
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.APP_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb tk
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Test
+        run: xvfb-run -a python -m pytest -q
+
+  macos:
+    needs: test
+    runs-on: macos-14  # Apple Silicon
+    defaults:
+      run:
+        working-directory: ${{ env.APP_DIR }}
+    env:
+      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Version
+        id: version
+        run: echo "version=$(bash packaging/version.sh)" >> "$GITHUB_OUTPUT"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build app
+        run: |
+          pyinstaller --noconfirm --windowed --name "$APP_NAME" \
+            --osx-bundle-identifier org.confocaldeck.app \
+            --collect-all tkinterdnd2 --collect-all sv_ttk --collect-all oirfile app.py
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(bash packaging/version.sh --numeric)" "dist/$APP_NAME.app/Contents/Info.plist"
+      - name: Self-test the built app
+        run: |
+          "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" --selftest "$RUNNER_TEMP/selftest.txt" || { cat "$RUNNER_TEMP/selftest.txt"; exit 1; }
+          cat "$RUNNER_TEMP/selftest.txt"
+      - name: Sign app (only if signing secrets are set)
+        if: env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KC_PW="$(uuidgen)"
+          security create-keychain -p "$KC_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
+          echo "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "dist/$APP_NAME.app"
+          codesign --verify --deep --strict "dist/$APP_NAME.app"
+      - name: Make DMG
+        run: bash packaging/macos/make_dmg.sh "dist/$APP_NAME.app" "installer/$APP_NAME-${{ steps.version.outputs.version }}-mac-arm64.dmg"
+      - name: Notarize DMG (only if signing secrets are set)
+        if: env.MACOS_CERTIFICATE_P12_BASE64 != '' && env.APPLE_ID != ''
+        run: |
+          DMG=$(ls installer/*.dmg)
+          codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ConfocalDeck-mac
+          path: ${{ env.APP_DIR }}/installer/*.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ${{ env.APP_DIR }}
+        shell: pwsh
+    env:
+      WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "version=$(bash packaging/version.sh)" >> "$GITHUB_OUTPUT"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build app
+        run: >
+          pyinstaller --noconfirm --windowed --name $env:APP_NAME
+          --collect-all tkinterdnd2 --collect-all sv_ttk --collect-all oirfile app.py
+      - name: Self-test the built app
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP "selftest.txt"
+          $p = Start-Process -FilePath "dist\$env:APP_NAME\$env:APP_NAME.exe" -ArgumentList "--selftest", "`"$report`"" -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report }
+          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
+      - name: Sign app (only if signing secrets are set)
+        if: env.WINDOWS_CERTIFICATE_PFX_BASE64 != ''
+        run: ./packaging/windows/sign.ps1 "dist\$env:APP_NAME\$env:APP_NAME.exe"
+      - name: Build installer
+        run: |
+          choco install innosetup -y --no-progress | Out-Null
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "/DSourceDir=$PWD\dist\$env:APP_NAME" "/O$PWD\installer" packaging\windows\ConfocalDeck.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Sign installer (only if signing secrets are set)
+        if: env.WINDOWS_CERTIFICATE_PFX_BASE64 != ''
+        run: ./packaging/windows/sign.ps1 (Get-ChildItem installer\*.exe).FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ConfocalDeck-windows
+          path: ${{ env.APP_DIR }}/installer/*.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

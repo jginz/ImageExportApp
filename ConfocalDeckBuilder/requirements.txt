@@ -1,0 +1,7 @@
+python-pptx
+Pillow
+tkinterdnd2
+sv-ttk
+darkdetect
+numpy
+oirfile==2026.10.22
